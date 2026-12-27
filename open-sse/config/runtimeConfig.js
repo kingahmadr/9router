@@ -81,6 +81,10 @@ export const EMPTY_PEEK_DEADLINE_MS = envMs("EMPTY_PEEK_DEADLINE_MS", 45 * 1000)
 // Fetch connect timeout: abort if upstream doesn't return response headers within this duration
 export const FETCH_CONNECT_TIMEOUT_MS = envMs("FETCH_CONNECT_TIMEOUT_MS", 60 * 1000);
 
+// undici TCP connect timeout (UND_ERR_CONNECT_TIMEOUT) — socket establishment only,
+// distinct from FETCH_CONNECT_TIMEOUT_MS above (response-header wait). Env: UNDICI_CONNECT_TIMEOUT_MS.
+export const UNDICI_CONNECT_TIMEOUT_MS = envMs("UNDICI_CONNECT_TIMEOUT_MS", 10 * 1000);
+
 // MiniMax Code gateways can delay headers until generation has finished.
 export const MINIMAX_CODE_RESPONSE_HEADERS_TIMEOUT_MS = envMs(
   "MINIMAX_CODE_RESPONSE_HEADERS_TIMEOUT_MS",

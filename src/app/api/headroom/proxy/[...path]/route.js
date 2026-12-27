@@ -50,10 +50,13 @@ function forwardedHeaders(request, target) {
 }
 
 function rewriteDashboardHtml(html) {
-  return html.replace(
-    /fetch\('(?=\/(?:stats|health|stats-history|transformations\/feed))/g,
-    `fetch('${DASHBOARD_PREFIX}`,
-  );
+  return html
+    // Root-relative asset/nav refs (/dashboard/static/…, /dashboard) would resolve
+    // against 9router's origin instead of upstream — re-home them under the proxy.
+    .replace(/(src|href)="\/dashboard(?=\/|")/g, `$1="${DASHBOARD_PREFIX}/dashboard`)
+    // API paths appear both as direct fetch('/stats…') args and as string literals
+    // handed to helpers (fetchJson('/health')); rewrite the literal, not just the call.
+    .replace(/'(?=\/(?:stats|health|settings|transformations))/g, `'${DASHBOARD_PREFIX}`);
 }
 
 async function proxy(request, { params }) {
@@ -78,7 +81,7 @@ async function proxy(request, { params }) {
       if (HOP_BY_HOP_HEADERS.has(header.toLowerCase())) headers.delete(header);
     }
 
-    if (path.join("/") === "dashboard") {
+    if (path[0] === "dashboard") {
       const contentType = response.headers.get("content-type") || "";
       if (contentType.includes("text/html")) {
         headers.delete("content-length");

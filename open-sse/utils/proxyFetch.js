@@ -7,6 +7,7 @@ import {
   STALE_SOCKET_ERROR_SUBSTRINGS,
   resolveKeepAliveTimeouts,
   isFreshSocketReplayEnabled,
+  UNDICI_CONNECT_TIMEOUT_MS,
 } from "../config/runtimeConfig.js";
 import { dbg } from "./debugLog.js";
 import { ensureClaudeCliVersion, applyClaudeCliVersion } from "./claudeCliVersion.js";
@@ -293,7 +294,13 @@ const TLS_ECDH_CURVE = process.env.NINEROUTER_TLS_ECDH_CURVE || "X25519:P-256:P-
 // families, fall over in 250ms — replaces the old global ipv4first flag, which fixed
 // one broken-family network by breaking the other (see claude-code#20240).
 // requestTls must stay TLS-options-only (connect-level options belong in `connect`).
-const EYEBALLS_CONNECT = { autoSelectFamily: true, autoSelectFamilyAttemptTimeout: 250 };
+// timeout = undici TCP connect timeout; without it undici's 10s default applies and
+// surfaces as UND_ERR_CONNECT_TIMEOUT.
+const EYEBALLS_CONNECT = {
+  autoSelectFamily: true,
+  autoSelectFamilyAttemptTimeout: 250,
+  timeout: UNDICI_CONNECT_TIMEOUT_MS,
+};
 function buildConnectOptions(insecure) {
   return { ...EYEBALLS_CONNECT, ecdhCurve: TLS_ECDH_CURVE, ...(insecure ? { rejectUnauthorized: false } : {}) };
 }

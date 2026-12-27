@@ -118,6 +118,15 @@ export default function PxpipeClient() {
         </div>
       </div>
 
+      <Card className="p-4">
+        <p className="font-medium text-warning">Not released yet</p>
+        <p className="text-sm text-text-muted mt-1">
+          PXPIPE is experimental and stays off by default. It sends large text as images, so models can
+          misread exact values such as IDs, hashes and paths. It only supports some models, on large
+          Claude-format requests. Not recommended for coding or infrastructure work.
+        </p>
+      </Card>
+
       <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
         <SummaryCard
           label="Status"
@@ -210,7 +219,7 @@ export default function PxpipeClient() {
           </ResponsiveContainer>
         ) : (
           <div className="h-32 flex items-center justify-center text-text-muted text-sm">
-            No savings recorded yet — enable PXPIPE in the Token Saver and route a large Claude-format request.
+            No savings recorded. PXPIPE is not released yet.
           </div>
         )}
       </Card>

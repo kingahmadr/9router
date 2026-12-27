@@ -37,6 +37,19 @@ export function isPidAlive(pid) {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
+// fs.closeSync on an already-closed fd throws EBADF; thrown inside a
+// ChildProcess event handler it escapes as an uncaughtException and takes the
+// server down. Spawn-fd closes can race (exit listener + settle path, error +
+// exit), so every close goes through this idempotent wrapper.
+function onceCloser(fd) {
+  let closed = false;
+  return () => {
+    if (closed) return;
+    closed = true;
+    try { fs.closeSync(fd); } catch { /* already closed */ }
+  };
+}
+
 export function getManagedPid() {
   const pid = readPid();
   return pid && isPidAlive(pid) ? pid : null;
@@ -67,6 +80,7 @@ export async function startHeadroomProxy({ port = DEFAULT_PORT, codeAware = fals
   ensureDir();
   // spawn stdio requires fd numbers, not WriteStream objects.
   const outFd = fs.openSync(LOG_FILE, "a");
+  const closeOutFd = onceCloser(outFd);
 
   const args = ["proxy", "--port", String(safePort), ...extrasProxyArgs({ codeAware, kompress })];
   const child = spawn(binary, args, {
@@ -77,7 +91,7 @@ export async function startHeadroomProxy({ port = DEFAULT_PORT, codeAware = fals
   });
 
   if (!child.pid) {
-    fs.closeSync(outFd);
+    closeOutFd();
     const err = new Error("Failed to spawn headroom proxy");
     err.code = "SPAWN_FAILED";
     throw err;
@@ -96,7 +110,7 @@ export async function startHeadroomProxy({ port = DEFAULT_PORT, codeAware = fals
     child.once("exit", (code) => {
       clearTimeout(startupTimer);
       clearPid();
-      fs.closeSync(outFd);
+      closeOutFd();
       const e = new Error(`headroom proxy exited early (code=${code}) — see proxy.log`);
       e.code = "EARLY_EXIT";
       reject(e);
@@ -104,7 +118,10 @@ export async function startHeadroomProxy({ port = DEFAULT_PORT, codeAware = fals
   });
 
   // Close parent's copy of the fd; child retains its own after unref.
-  fs.closeSync(outFd);
+  // Idempotent: the exit listener above may already have closed it if the
+  // proxy died right at the 8s boundary — a second closeSync would throw
+  // EBADF from inside the event handler and crash the server.
+  closeOutFd();
 
   return { pid: child.pid, alreadyRunning: false };
 }
@@ -186,6 +203,7 @@ export async function installHeadroomExtras(extras = []) {
   ensureDir();
   // Truncate ("w") so the log reflects only the current install for live progress.
   const outFd = fs.openSync(INSTALL_LOG_FILE, "w");
+  const closeOutFd = onceCloser(outFd);
   const child = spawn(py, args, {
     stdio: ["ignore", outFd, outFd],
     windowsHide: true,
@@ -193,9 +211,10 @@ export async function installHeadroomExtras(extras = []) {
   });
 
   return new Promise((resolve, reject) => {
-    child.once("error", (e) => { fs.closeSync(outFd); reject(e); });
+    // Both handlers can fire on spawn failure (error, then exit) — close is idempotent.
+    child.once("error", (e) => { closeOutFd(); reject(e); });
     child.once("exit", (code) => {
-      fs.closeSync(outFd);
+      closeOutFd();
       if (code === 0) {
         const status = getInstalledHeadroomExtras(py);
         resolve({ success: true, code, spec, extras: requested, ...status });
@@ -228,6 +247,7 @@ export async function uninstallHeadroomExtras(extras = []) {
 
   ensureDir();
   const outFd = fs.openSync(INSTALL_LOG_FILE, "w");
+  const closeOutFd = onceCloser(outFd);
   const child = spawn(py, args, {
     stdio: ["ignore", outFd, outFd],
     windowsHide: true,
@@ -235,9 +255,10 @@ export async function uninstallHeadroomExtras(extras = []) {
   });
 
   return new Promise((resolve, reject) => {
-    child.once("error", (e) => { fs.closeSync(outFd); reject(e); });
+    // Both handlers can fire on spawn failure (error, then exit) — close is idempotent.
+    child.once("error", (e) => { closeOutFd(); reject(e); });
     child.once("exit", (code) => {
-      fs.closeSync(outFd);
+      closeOutFd();
       if (code === 0) {
         const status = getInstalledHeadroomExtras(py);
         resolve({ success: true, code, removed: pkgs, extras: requested, ...status });
