@@ -2,7 +2,17 @@
 
 import { useState, useEffect, useCallback, useRef } from "react";
 import { createPortal } from "react-dom";
+import {
+  AreaChart,
+  Area,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  ResponsiveContainer,
+} from "recharts";
 import { Card, Button, Input, Modal, Select, Toggle, ConfirmModal } from "@/shared/components";
+import Pagination from "@/shared/components/Pagination";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 import { getCurrentLocale, onLocaleChange, translate } from "@/i18n/runtime";
 import {
@@ -13,6 +23,239 @@ import {
 
 const EMPTY_PRESET = { name: "", system: "", pairs: [] };
 const PROMPT_FIELD = "w-full rounded-lg border border-border bg-transparent p-2.5 text-sm focus:border-primary focus:outline-none";
+
+// ---- Token-saver stats ----
+// Events come from /api/token-saver/stats (RTK/Caveman/Ponytail/CustomPrompt
+// event store + PXPIPE adapter). Units are per-saver native and never summed:
+// RTK = exact bytes, injectors = injection cost (chars / est. tokens — their
+// savings are response-side), PXPIPE = estimated tokens. Headroom keeps its
+// own dashboard (linked below).
+
+const STATS_WINDOW_TABS = [
+  { id: "today", label: "Today" },
+  { id: "last7d", label: "7 days" },
+  { id: "last30d", label: "30 days" },
+  { id: "all", label: "All time" },
+];
+
+const RECENT_PAGE_SIZE = 10;
+
+const STATS_SAVERS = [
+  { id: "rtk", label: "RTK", unit: "bytes saved (exact)", chartKey: "savedBytes", color: "var(--color-primary)" },
+  { id: "caveman", label: "Caveman", unit: "prompt injected (cost)", chartKey: "promptTokensEst", color: "var(--color-primary)" },
+  { id: "ponytail", label: "Ponytail", unit: "prompt injected (cost)", chartKey: "promptTokensEst", color: "var(--color-primary)" },
+  { id: "customPrompt", label: "Custom prompt", unit: "prompt injected (cost)", chartKey: "promptTokensEst", color: "var(--color-primary)" },
+  { id: "pxpipe", label: "PXPIPE (not released)", unit: "tokens saved (est.)", chartKey: "tokensSavedEst", color: "var(--color-success)" },
+];
+
+const fmtBytes = (n) => {
+  const v = Number(n) || 0;
+  if (v >= 1048576) return `${(v / 1048576).toFixed(2)} MB`;
+  if (v >= 1024) return `${(v / 1024).toFixed(1)} KB`;
+  return `${v} B`;
+};
+
+const fmtCompact = (n) => {
+  const v = Number(n) || 0;
+  if (v >= 1000000) return `${(v / 1000000).toFixed(2)}M`;
+  if (v >= 1000) return `${(v / 1000).toFixed(1)}K`;
+  return String(v);
+};
+
+const recentMetric = (ev) => {
+  if (!ev) return "—";
+  if (ev.saver === "rtk") return `${fmtBytes(ev.savedBytes)} saved · ${ev.hits || 0} hit${ev.hits === 1 ? "" : "s"}`;
+  if (ev.saver === "caveman" || ev.saver === "ponytail") {
+    return ev.injected ? `${ev.promptChars || 0} chars injected (${ev.level || "?"})` : `not injected (${ev.level || "?"})`;
+  }
+  if (ev.saver === "customPrompt") {
+    return ev.injected
+      ? `${ev.promptChars || 0} chars${ev.pairs ? ` +${ev.pairs} pair${ev.pairs === 1 ? "" : "s"}` : ""}`
+      : "not injected";
+  }
+  if (ev.saver === "pxpipe") return `${fmtCompact(ev.tokensSavedEst)} tokens saved (est.)`;
+  return "—";
+};
+
+function SaverStatCard({ saver, totals, active, onSelect }) {
+  const t = totals || {};
+  let headline, sub;
+  if (saver.id === "rtk") {
+    headline = fmtBytes(t.savedBytes);
+    sub = `${t.requests || 0} requests · ${t.applied || 0} compressed${t.savedPct ? ` · ${t.savedPct}%` : ""}`;
+  } else if (saver.id === "pxpipe") {
+    headline = fmtCompact(t.tokensSavedEst);
+    sub = `${t.requests || 0} requests · ${t.compressed || 0} compressed${t.savedPct ? ` · ${t.savedPct}%` : ""}`;
+  } else {
+    headline = fmtCompact(t.promptTokensEst);
+    sub = `${t.injected || 0} injected · ${t.deduped || 0} not injected · ${t.requests || 0} requests`;
+  }
+  return (
+    <button
+      type="button"
+      aria-pressed={active}
+      onClick={() => onSelect(saver.id)}
+      className={`text-left rounded-xl border p-3 transition-colors ${active ? "border-primary bg-primary/5" : "border-border hover:border-primary/50"}`}
+    >
+      <p className="text-xs text-text-muted uppercase tracking-wide">{saver.label}</p>
+      <p className="text-lg font-semibold mt-0.5">{headline}</p>
+      <p className="text-[11px] text-text-muted mt-0.5">{sub}</p>
+      <p className="text-[11px] text-text-muted mt-0.5 italic">{saver.unit}</p>
+    </button>
+  );
+}
+
+function StatsSection() {
+  const [stats, setStats] = useState(null);
+  const [windowId, setWindowId] = useState("last7d");
+  const [timelineSaver, setTimelineSaver] = useState("rtk");
+  const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
+  const [recentPage, setRecentPage] = useState(1);
+
+  const load = useCallback(() => fetch("/api/token-saver/stats", { headers: { "Cache-Control": "no-store" } })
+    .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+    .then((data) => { setStats(data); setFailed(false); })
+    .catch(() => setFailed(true))
+    .finally(() => setLoading(false)), []);
+
+  useEffect(() => { load(); }, [load]);
+
+  const refresh = () => { setLoading(true); setRecentPage(1); load(); };
+
+  const saverDef = STATS_SAVERS.find((s) => s.id === timelineSaver) || STATS_SAVERS[0];
+  const chartData = (stats?.timeline || []).map((d) => ({
+    date: d.date,
+    value: d.bySaver?.[timelineSaver]?.[saverDef.chartKey] || 0,
+  }));
+  const hasChart = chartData.some((d) => d.value > 0);
+  const fmtAxis = saverDef.id === "rtk" ? fmtBytes : fmtCompact;
+
+  return (
+    <Card className="p-4">
+      <div className="flex items-center justify-between mb-3 gap-2 flex-wrap">
+        <h3 className="font-medium">{translate("Stats")}</h3>
+        <div className="flex items-center gap-1 flex-wrap">
+          {STATS_WINDOW_TABS.map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              aria-pressed={windowId === tab.id}
+              onClick={() => setWindowId(tab.id)}
+              className={`px-2.5 py-1 rounded-lg text-xs transition-colors ${windowId === tab.id ? "bg-primary text-white" : "text-text-muted hover:bg-surface"}`}
+            >
+              {tab.label}
+            </button>
+          ))}
+          <Button variant="ghost" size="sm" onClick={refresh} disabled={loading}>
+            {loading ? "…" : translate("Refresh")}
+          </Button>
+        </div>
+      </div>
+
+      {failed && (
+        <p role="alert" className="text-sm text-danger mb-3">{translate("Could not load token saver stats.")}</p>
+      )}
+
+      <div className="grid grid-cols-2 md:grid-cols-5 gap-2 mb-4">
+        {STATS_SAVERS.map((saver) => (
+          <SaverStatCard
+            key={saver.id}
+            saver={saver}
+            totals={stats?.windows?.[windowId]?.[saver.id]}
+            active={timelineSaver === saver.id}
+            onSelect={setTimelineSaver}
+          />
+        ))}
+      </div>
+
+      {hasChart ? (
+        <ResponsiveContainer width="100%" height={220}>
+          <AreaChart data={chartData} margin={{ top: 4, right: 8, left: 0, bottom: 0 }}>
+            <defs>
+              <linearGradient id="gradSaverStats" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="5%" stopColor={saverDef.color} stopOpacity={0.25} />
+                <stop offset="95%" stopColor={saverDef.color} stopOpacity={0} />
+              </linearGradient>
+            </defs>
+            <CartesianGrid stroke="var(--color-border)" strokeDasharray="3 3" strokeOpacity={0.6} />
+            <XAxis dataKey="date" tick={{ fontSize: 11, fill: "currentColor", fillOpacity: 0.6 }} tickLine={false} axisLine={false} tickFormatter={(d) => d.slice(5)} />
+            <YAxis tick={{ fontSize: 11, fill: "currentColor", fillOpacity: 0.6 }} tickLine={false} axisLine={false} tickFormatter={fmtAxis} width={56} />
+            <Tooltip
+              contentStyle={{
+                backgroundColor: "var(--color-surface)",
+                border: "1px solid var(--color-border)",
+                borderRadius: "12px",
+                boxShadow: "var(--lg-shadow)",
+                fontSize: "12px",
+                color: "var(--color-text-main)",
+              }}
+              formatter={(v) => [saverDef.id === "rtk" ? fmtBytes(v) : fmtCompact(v), saverDef.unit]}
+              labelFormatter={(d) => d}
+            />
+            <Area type="monotone" dataKey="value" stroke={saverDef.color} fill="url(#gradSaverStats)" strokeWidth={2} isAnimationActive={false} />
+          </AreaChart>
+        </ResponsiveContainer>
+      ) : (
+        <div className="h-32 flex items-center justify-center text-text-muted text-sm text-center">
+          {translate("No events for this saver in the last 30 days.")}
+        </div>
+      )}
+
+      {(stats?.recent || []).length > 0 && (
+        <div className="mt-4">
+          <h4 className="text-sm font-medium mb-2">{translate("Recent events")}</h4>
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="text-left text-xs text-text-muted border-b border-border">
+                  <th className="py-2 pr-3">{translate("Time")}</th>
+                  <th className="py-2 pr-3">{translate("Saver")}</th>
+                  <th className="py-2 pr-3">{translate("Model")}</th>
+                  <th className="py-2">{translate("Metric")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {stats.recent.slice((recentPage - 1) * RECENT_PAGE_SIZE, recentPage * RECENT_PAGE_SIZE).map((ev, i) => (
+                  <tr key={i} className="border-b border-border/50 last:border-0">
+                    <td className="py-2 pr-3 text-xs text-text-muted whitespace-nowrap">
+                      {new Date(ev.ts).toLocaleString()}
+                    </td>
+                    <td className="py-2 pr-3 text-xs">{ev.saver}</td>
+                    <td className="py-2 pr-3 text-xs truncate max-w-[200px]">{ev.model || "—"}</td>
+                    <td className="py-2 text-xs">{recentMetric(ev)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <Pagination
+            currentPage={recentPage}
+            pageSize={RECENT_PAGE_SIZE}
+            totalItems={stats.recent.length}
+            onPageChange={setRecentPage}
+            className="pb-0"
+          />
+        </div>
+      )}
+
+      <div className="mt-4 flex items-center gap-3 text-xs text-text-muted flex-wrap">
+        <span>{translate("Headroom stats:")}</span>
+        <a href={stats?.links?.headroomDashboard || "/api/headroom/proxy/dashboard"} target="_blank" rel="noreferrer" className="text-primary hover:underline">
+          {translate("Headroom dashboard")}
+        </a>
+        <span>·</span>
+        <span>{translate("PXPIPE:")}</span>
+        <a href={stats?.links?.pxpipePage || "/dashboard/pxpipe"} className="text-primary hover:underline">
+          {translate("PXPIPE page")}
+        </a>
+      </div>
+      <p className="mt-2 text-xs text-warning">
+        {translate("PXPIPE is not released yet and stays off by default. It sends large text as images, so models can misread exact values such as IDs, hashes and paths, and it only supports some models on large Claude-format requests.")}
+      </p>
+    </Card>
+  );
+}
 
 function CustomPromptPresets({ settings, onChange }) {
   const { enabled, presets, active } = settings;
@@ -682,6 +925,7 @@ export default function TokenSaverClient() {
 
   return (
     <div className="space-y-6 p-6">
+      <StatsSection />
       <Card id="rtk">
         <div className="flex items-center justify-between mb-2">
           <h2 className="text-lg font-semibold flex items-center gap-2">

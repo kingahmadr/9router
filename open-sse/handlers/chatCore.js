@@ -53,7 +53,7 @@ export function stripContinuityFields(body) {
  * @param {object} options.credentials - Provider credentials
  * @param {string} options.sourceFormatOverride - Override detected source format (e.g. "openai-responses")
  */
-export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides }) {
+export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, onSaverEvent, sourceFormatOverride, providerThinking, providerOverrides }) {
   const { provider, model } = modelInfo;
   const requestStartTime = Date.now();
   // Stable per-session color so all lines of one CLI conversation share a tag
@@ -280,6 +280,17 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
 
   // RTK: compress tool_result content. Skipped when already done pre-translate.
   const rtkStats = preTranslateRtk || compressMessages(translatedBody, tokenSaverEnabled && rtkEnabled);
+  // Token-saver stats events: fire-and-forget, never break the request (pxpipe precedent).
+  const emitSaverEvent = (ev) => { try { onSaverEvent?.(ev); } catch { /* stats must not break requests */ } };
+  if (rtkStats?.hits?.length) {
+    emitSaverEvent({
+      saver: "rtk", model: upstreamModel, provider,
+      bytesBefore: rtkStats.bytesBefore || 0, bytesAfter: rtkStats.bytesAfter || 0,
+      savedBytes: Math.max(0, (rtkStats.bytesBefore || 0) - (rtkStats.bytesAfter || 0)),
+      hits: rtkStats.hits.length,
+      filters: [...new Set(rtkStats.hits.map((h) => h && h.filter).filter(Boolean))],
+    });
+  }
 
   // Headroom: optional external proxy compression; fail open if proxy is absent.
   const headroomDiagnostics = {};
@@ -305,13 +316,23 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
 
   // Caveman: inject terse-style system prompt
   if (tokenSaverEnabled && cavemanEnabled && cavemanLevel) {
-    injectCaveman(translatedBody, finalFormat, cavemanLevel);
+    const cavemanStatus = injectCaveman(translatedBody, finalFormat, cavemanLevel);
+    emitSaverEvent({
+      saver: "caveman", model: upstreamModel, provider, level: cavemanLevel,
+      injected: !!cavemanStatus?.injected, promptChars: cavemanStatus?.promptChars || 0,
+      promptTokensEst: Math.round((cavemanStatus?.promptChars || 0) / 4),
+    });
     xf.push(`CAVEMAN:${cavemanLevel}`);
   }
 
   // Ponytail: inject lazy-senior-dev system prompt
   if (tokenSaverEnabled && ponytailEnabled && ponytailLevel) {
-    injectPonytail(translatedBody, finalFormat, ponytailLevel);
+    const ponytailStatus = injectPonytail(translatedBody, finalFormat, ponytailLevel);
+    emitSaverEvent({
+      saver: "ponytail", model: upstreamModel, provider, level: ponytailLevel,
+      injected: !!ponytailStatus?.injected, promptChars: ponytailStatus?.promptChars || 0,
+      promptTokensEst: Math.round((ponytailStatus?.promptChars || 0) / 4),
+    });
     xf.push(`PONYTAIL:${ponytailLevel}`);
   }
 
@@ -319,13 +340,23 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
   if (customPromptEnabled) {
     const pairs = body.previous_response_id || body.conversation ? null : customPromptPairs;
     const originalInput = translatedBody.input;
+    const customChars = customPrompt?.trim().length || 0;
     if (injectCustomPrompt(translatedBody, finalFormat, customPrompt, pairs)) {
+      emitSaverEvent({
+        saver: "customPrompt", model: upstreamModel, provider, injected: true,
+        promptChars: customChars, promptTokensEst: Math.round(customChars / 4), pairs: pairs?.length || 0,
+      });
       xf.push(`CUSTOMPROMPT:${customPrompt?.trim().length || 0}c${pairs?.length ? `+${pairs.length}pairs` : ""}`);
       // Codex derives its cache key from the first assistant turn unless given the original session.
       if (provider === "codex" && pairs?.length && originalInput !== translatedBody.input &&
           !translatedBody.prompt_cache_key && sessionSeed && sessionSeed !== connectionId) {
         translatedBody.prompt_cache_key = sessionSeed;
       }
+    } else {
+      emitSaverEvent({
+        saver: "customPrompt", model: upstreamModel, provider, injected: false,
+        promptChars: customChars, promptTokensEst: 0, pairs: pairs?.length || 0,
+      });
     }
   }
 

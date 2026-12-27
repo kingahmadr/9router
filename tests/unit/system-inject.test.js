@@ -481,3 +481,77 @@ describe("system-inject fail-open", () => {
     expect(body.messages[0].content).toContain(afterCaveman);
   });
 });
+
+describe("system-inject return contract", () => {
+  it("applied on chat messages with promptChars", () => {
+    const body = { messages: [{ role: ROLE.SYSTEM, content: "hello" }] };
+    expect(injectSystemPrompt(body, FORMATS.OPENAI, P1)).toEqual({ injected: true, promptChars: P1.length });
+  });
+
+  it("applied on instructions string", () => {
+    const body = { instructions: "base" };
+    expect(injectSystemPrompt(body, FORMATS.OPENAI, P1)).toEqual({ injected: true, promptChars: P1.length });
+  });
+
+  it("applied on responses input[]", () => {
+    const body = { input: [{ type: RESPONSES_ITEM.MESSAGE, role: ROLE.USER, content: [{ type: RESPONSES_ITEM.INPUT_TEXT, text: "hi" }] }] };
+    const r = injectSystemPrompt(body, FORMATS.OPENAI_RESPONSES, P1);
+    expect(r.injected).toBe(true);
+    expect(r.promptChars).toBe(P1.length);
+    expect(body.input[0].role).toBe(ROLE.SYSTEM);
+  });
+
+  it("applied on claude system string", () => {
+    const body = { system: "base" };
+    expect(injectSystemPrompt(body, FORMATS.CLAUDE, P1)).toEqual({ injected: true, promptChars: P1.length });
+  });
+
+  it("applied on gemini parts", () => {
+    const body = { systemInstruction: { parts: [{ text: "base" }] } };
+    expect(injectSystemPrompt(body, FORMATS.GEMINI, P1)).toEqual({ injected: true, promptChars: P1.length });
+  });
+
+  it("applied on kiro conversationState", () => {
+    const body = { conversationState: { currentMessage: { userInputMessage: { content: "hi" } } } };
+    expect(injectSystemPrompt(body, FORMATS.KIRO, P1)).toEqual({ injected: true, promptChars: P1.length });
+  });
+
+  it("second call reports deduped and keeps promptChars", () => {
+    const body = { messages: [{ role: ROLE.SYSTEM, content: "hello" }] };
+    injectSystemPrompt(body, FORMATS.OPENAI, P1);
+    const r = injectSystemPrompt(body, FORMATS.OPENAI, P1);
+    expect(r.injected).toBe(false);
+    expect(r.reason).toBe("deduped");
+    expect(r.promptChars).toBe(P1.length);
+    expect(body.messages[0].content).toBe(`hello${SEP}${P1}`);
+  });
+
+  it("noop on string input (must stay untouched)", () => {
+    const body = { input: "plain text" };
+    const r = injectSystemPrompt(body, FORMATS.OPENAI_RESPONSES, P1);
+    expect(r.injected).toBe(false);
+    expect(r.reason).toBe("noop");
+    expect(body.input).toBe("plain text");
+  });
+
+  it("empty reason when prompt missing", () => {
+    const r = injectSystemPrompt({ messages: [] }, FORMATS.OPENAI, "");
+    expect(r).toEqual({ injected: false, promptChars: 0, reason: "empty" });
+  });
+
+  it("frozen messages array fails open without throwing", () => {
+    const body = { messages: [] };
+    Object.freeze(body.messages);
+    const r = injectSystemPrompt(body, FORMATS.OPENAI, P1);
+    expect(r.injected).toBe(false);
+    expect(body.messages).toHaveLength(0);
+  });
+
+  it("caveman and ponytail propagate the status object", () => {
+    const body = { messages: [{ role: ROLE.USER, content: "hi" }] };
+    const rc = injectCaveman(body, FORMATS.OPENAI, "lite");
+    expect(rc).toEqual({ injected: true, promptChars: CAVEMAN_PROMPTS.lite.length });
+    const rp = injectPonytail(body, FORMATS.OPENAI, "full");
+    expect(rp).toEqual({ injected: true, promptChars: PONYTAIL_PROMPTS.full.length });
+  });
+});
