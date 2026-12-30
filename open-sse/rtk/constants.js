@@ -3,6 +3,8 @@ export const RAW_CAP = 10 * 1024 * 1024;      // 10 MiB
 export const MIN_COMPRESS_SIZE = 500;          // bytes; skip tiny blobs
 export const NORMALIZE_MIN_CHARS = 400;        // upstream RTK_PROXY_NORM default floor
 export const HEADROOM_TOOL_OUTPUT_MAX_DEPTH = 8; // bound native tool-output traversal
+export const DEDUP_MIN_CHARS = 500;            // shorter repeated tool results stay verbatim
+export const DEDUP_PREVIEW_CHARS = 80;         // first-copy preview shown in the pointer
 export const DETECT_WINDOW = 1024;             // autodetect peeks first N chars
 export const GIT_DIFF_HUNK_MAX_LINES = 100;    // per-hunk line cap
 export const GIT_DIFF_CONTEXT_KEEP = 3;        // context lines around changes
@@ -20,6 +22,7 @@ export const FIND_TOTAL_DIR_MAX = 20;          // match rust: dirs.iter().take(2
 
 // ls compact_ls (rtk/src/cmds/system/ls.rs)
 export const LS_EXT_SUMMARY_TOP = 5;           // top-N extensions in summary
+export const LS_MIN_RUN_ROWS = 3;              // shorter runs of ls rows stay verbatim
 export const LS_NOISE_DIRS = [
   "node_modules", ".git", "target", "__pycache__",
   ".next", "dist", "build", ".cache", ".turbo",
@@ -60,7 +63,8 @@ export const FILTERS = {
   SEARCH_LIST: "search-list",
   BUILD_OUTPUT: "build-output",
   PYTEST: "pytest",
-  GO_TEST: "go-test"
+  GO_TEST: "go-test",
+  DUPLICATE_RESULT: "duplicate-result"
 };
 
 // Lossy filters that can silently drop content the model needs: the middle of

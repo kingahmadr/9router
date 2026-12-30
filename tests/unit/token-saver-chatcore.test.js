@@ -100,6 +100,27 @@ describe("handleChatCore token-saver stats emission", () => {
     expect(onSaverEvent.mock.calls.map((c) => c[0]).find((e) => e.saver === "rtk")).toBeUndefined();
   });
 
+  it.each([
+    ["on", { rtkDedupEnabled: true }, true],
+    ["off by default", {}, false],
+    ["opted out by header", { rtkDedupEnabled: true, clientRawRequest: { endpoint: "/v1/chat/completions", body: {}, headers: { [TOKEN_SAVER_HEADER]: "off" } } }, false],
+  ])("duplicate tool results: %s", async (_, overrides, expected) => {
+    const onSaverEvent = vi.fn();
+    const body = toolBody();
+    const content = JSON.stringify({ output: "unique text ".repeat(80), exit_code: 0 });
+    body.messages[2].content = content;
+    body.messages.push(
+      { role: "assistant", tool_calls: [{ id: "call_2", type: "function", function: { name: "build", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "call_2", content },
+    );
+    await handleChatCore(baseOpts({ body, rtkEnabled: true, onSaverEvent, ...overrides }));
+    const sent = executeMock.mock.calls[0][0].body.messages.filter((m) => m.role === "tool");
+    expect(sent[0].content).toBe(content);
+    expect(sent[1].content.startsWith("[Duplicate tool result")).toBe(expected);
+    const filters = onSaverEvent.mock.calls.flatMap((c) => c[0].filters || []);
+    expect(filters.includes("duplicate-result")).toBe(expected);
+  });
+
   it("emits a caveman event with level and promptChars", async () => {
     const onSaverEvent = vi.fn();
     await handleChatCore(baseOpts({ cavemanEnabled: true, cavemanLevel: "lite", onSaverEvent }));

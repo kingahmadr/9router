@@ -388,6 +388,32 @@ describe("RTK filters (extras)", () => {
     expect(out).toContain("main.js");
   });
 
+  it("ls: keeps every unrelated line, in order", () => {
+    const row = (i) => `-rw-r--r-- 1 u u ${1000 + i} Dec 28 06:2${i} file${i}.js`;
+    const input = [
+      "=== listing", "total 40", ...Array.from({ length: 6 }, (_, i) => row(i)),
+      "FAIL src/a.test.js: expected 1 got 2", "",
+      "HTTP 500 at Dec 28 06:20 upstream", row(7), "total 3 tests failed",
+      ...Array.from({ length: 6 }, (_, i) => row(i)), "done"
+    ].join("\n");
+    const out = ls(input);
+    const kept = ["=== listing", "FAIL src/a.test.js: expected 1 got 2", "HTTP 500 at Dec 28 06:20 upstream", row(7), "total 3 tests failed", "done"];
+    const lines = out.split("\n");
+    const positions = kept.map((l) => lines.indexOf(l));
+    expect(positions).not.toContain(-1);
+    expect(positions).toEqual([...positions].sort((a, b) => a - b));
+    expect(out.length).toBeLessThan(input.length);
+    expect(out.match(/Summary: 6 files, 0 dirs/g)).toHaveLength(2);
+  });
+
+  it("ls: runs under 3 rows and device rows stay verbatim", () => {
+    const input = [
+      "-rw-r--r-- 1 u u 10 Dec 28 06:20 a.js", "-rw-r--r-- 1 u u 10 Dec 28 06:20 b.js", "note",
+      "crw-rw-rw- 1 root root 1, 3 Dec 28 06:20 null"
+    ].join("\n");
+    expect(ls(input)).toBe(input);
+  });
+
   it("tree: removes summary, keeps structure", () => {
     const input = ".\n├── src\n│   └── main.rs\n└── Cargo.toml\n\n2 directories, 3 files\n";
     const out = tree(input);
