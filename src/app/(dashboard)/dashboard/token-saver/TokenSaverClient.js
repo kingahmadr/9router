@@ -453,6 +453,7 @@ function CustomPromptPresets({ settings, onChange }) {
 
 export default function TokenSaverClient() {
   const [rtkEnabled, setRtkEnabledState] = useState(true);
+  const [rtkDedupEnabled, setRtkDedupEnabled] = useState(false);
   const [headroomEnabled, setHeadroomEnabled] = useState(false);
   const [headroomUrl, setHeadroomUrl] = useState("http://localhost:8787");
   const [headroomTimeoutMs, setHeadroomTimeoutMs] = useState(3000);
@@ -545,6 +546,19 @@ export default function TokenSaverClient() {
       if (res.ok) setRtkEnabledState(value);
     } catch (error) {
       console.log("Error updating rtkEnabled:", error);
+    }
+  };
+
+  const handleRtkDedupEnabled = async (value) => {
+    try {
+      const res = await fetch("/api/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rtkDedupEnabled: value }),
+      });
+      if (res.ok) setRtkDedupEnabled(value);
+    } catch (error) {
+      console.log("Error updating rtkDedupEnabled:", error);
     }
   };
 
@@ -869,6 +883,7 @@ export default function TokenSaverClient() {
         if (res.ok) {
           const data = await res.json();
           setRtkEnabledState(data.rtkEnabled !== false);
+          setRtkDedupEnabled(!!data.rtkDedupEnabled);
           setHeadroomEnabled(!!data.headroomEnabled);
           setHeadroomUrl(data.headroomUrl || "http://localhost:8787");
           if (typeof data.headroomTimeoutMs === "number") setHeadroomTimeoutMs(data.headroomTimeoutMs);
@@ -955,6 +970,20 @@ export default function TokenSaverClient() {
           <Toggle
             checked={rtkEnabled}
             onChange={() => handleRtkEnabled(!rtkEnabled)}
+          />
+        </div>
+        <div className="flex items-center justify-between py-4 border-b border-border gap-4">
+          <div className="min-w-0 flex-1">
+            <p className="font-medium">Deduplicate tool results (experimental)</p>
+            <p className="text-sm text-text-muted">
+              Sends an exact repeat of a tool result once and points later
+              copies to it. Needs RTK. Models may miss the reference.
+            </p>
+          </div>
+          <Toggle
+            checked={rtkDedupEnabled}
+            disabled={!rtkEnabled}
+            onChange={() => handleRtkDedupEnabled(!rtkDedupEnabled)}
           />
         </div>
         <div className="flex items-center justify-between py-4 gap-4 flex-wrap">

@@ -1,6 +1,8 @@
 // RTK port: compress tool_result content in LLM request bodies
 // Applied in chatCore on the source-format body, before translateRequest.
-import { RAW_CAP, MIN_COMPRESS_SIZE, NORMALIZE_MIN_CHARS } from "./constants.js";
+import {
+  RAW_CAP, MIN_COMPRESS_SIZE, NORMALIZE_MIN_CHARS, DEDUP_MIN_CHARS, DEDUP_PREVIEW_CHARS, FILTERS
+} from "./constants.js";
 import { autoDetectFilter } from "./autodetect.js";
 import { safeApply } from "./applyFilter.js";
 
@@ -60,13 +62,14 @@ function buildToolNameMap(items) {
 }
 
 // Compress tool_result content in-place. Returns stats or null if disabled/failed.
-export function compressMessages(body, enabled) {
+// dedupe: also replace exact repeats of a tool result with a pointer to the first copy.
+export function compressMessages(body, enabled, { dedupe = false } = {}) {
   if (!enabled) return null;
   if (!body) return null;
 
   // Kiro format: conversationState.history + conversationState.currentMessage
   if (body.conversationState) {
-    return compressKiroFormat(body, enabled);
+    return compressKiroFormat(body, dedupe);
   }
 
   // Support both OpenAI/Claude "messages" and OpenAI Responses "input"
@@ -76,6 +79,7 @@ export function compressMessages(body, enabled) {
   if (!items) return null;
 
   const toolNames = buildToolNameMap(items);
+  const seen = dedupe ? new Map() : null;
   const stats = { bytesBefore: 0, bytesAfter: 0, hits: [] };
   try {
     for (let i = 0; i < items.length; i++) {
@@ -85,22 +89,25 @@ export function compressMessages(body, enabled) {
       // Shape 4: OpenAI Responses — top-level { type:"function_call_output", output: string | [{type:"input_text", text}] }
       if (msg.type === "function_call_output") {
         const toolName = toolNames.get(msg.call_id);
+        const dedup = dedupTarget(seen, msg, msg.call_id);
         if (typeof msg.output === "string") {
-          msg.output = compressText(msg.output, stats, "openai-responses-string", toolName);
+          msg.output = compressText(msg.output, stats, "openai-responses-string", toolName, dedup);
         } else if (Array.isArray(msg.output)) {
           for (let k = 0; k < msg.output.length; k++) {
             const part = msg.output[k];
             if (part && part.type === "input_text" && typeof part.text === "string") {
-              part.text = compressText(part.text, stats, "openai-responses-array", toolName);
+              part.text = compressText(part.text, stats, "openai-responses-array", toolName, dedup);
             }
           }
         }
         continue;
       }
 
+      const toolDedup = msg.role === "tool" ? dedupTarget(seen, msg, msg.tool_call_id) : null;
+
       // Shape 1: OpenAI tool message — { role:"tool", content: "string" }
       if (msg.role === "tool" && typeof msg.content === "string") {
-        msg.content = compressText(msg.content, stats, "openai-tool", toolNames.get(msg.tool_call_id));
+        msg.content = compressText(msg.content, stats, "openai-tool", toolNames.get(msg.tool_call_id), toolDedup);
         continue;
       }
 
@@ -112,7 +119,7 @@ export function compressMessages(body, enabled) {
         for (let k = 0; k < msg.content.length; k++) {
           const part = msg.content[k];
           if (part && part.type === "text" && typeof part.text === "string") {
-            part.text = compressText(part.text, stats, "openai-tool-array", toolName);
+            part.text = compressText(part.text, stats, "openai-tool-array", toolName, toolDedup);
           }
         }
         continue;
@@ -125,15 +132,16 @@ export function compressMessages(body, enabled) {
         if (block.is_error === true) continue; // preserve error traces
 
         const toolName = toolNames.get(block.tool_use_id);
+        const dedup = dedupTarget(seen, block, block.tool_use_id);
         if (typeof block.content === "string") {
           // Shape 2: claude string form
-          block.content = compressText(block.content, stats, "claude-string", toolName);
+          block.content = compressText(block.content, stats, "claude-string", toolName, dedup);
         } else if (Array.isArray(block.content)) {
           // Shape 3: claude array form — compress each text part
           for (let k = 0; k < block.content.length; k++) {
             const part = block.content[k];
             if (part && part.type === "text" && typeof part.text === "string") {
-              part.text = compressText(part.text, stats, "claude-array", toolName);
+              part.text = compressText(part.text, stats, "claude-array", toolName, dedup);
             }
           }
         }
@@ -147,7 +155,7 @@ export function compressMessages(body, enabled) {
 }
 
 // Compress Kiro format: conversationState.history[].userInputMessage.userInputMessageContext.toolResults[].content[].text
-function compressKiroFormat(body, enabled) {
+function compressKiroFormat(body, dedupe) {
   const stats = { bytesBefore: 0, bytesAfter: 0, hits: [] };
   try {
     const state = body.conversationState;
@@ -155,6 +163,7 @@ function compressKiroFormat(body, enabled) {
     if (state?.currentMessage) allMessages.push(state.currentMessage);
 
     const toolNames = buildKiroToolNameMap(allMessages);
+    const seen = dedupe ? new Map() : null;
     for (const msg of allMessages) {
       const toolResults = msg?.userInputMessage?.userInputMessageContext?.toolResults;
       if (!Array.isArray(toolResults)) continue;
@@ -164,9 +173,10 @@ function compressKiroFormat(body, enabled) {
         if (!Array.isArray(tr.content)) continue;
 
         const toolName = toolNames.get(tr.toolUseId);
+        const dedup = dedupTarget(seen, tr, tr.toolUseId);
         for (const part of tr.content) {
           if (part && typeof part.text === "string") {
-            part.text = compressText(part.text, stats, "kiro-tool-result", toolName);
+            part.text = compressText(part.text, stats, "kiro-tool-result", toolName, dedup);
           }
         }
       }
@@ -190,7 +200,51 @@ function buildKiroToolNameMap(messages) {
   return map;
 }
 
-function compressText(text, stats, shape, toolName) {
+function compressText(text, stats, shape, toolName, dedup) {
+  const out = filterText(text, stats, shape, toolName);
+  const pointer = dedup && duplicatePointer(out, toolName, dedup);
+  if (!pointer) return out;
+  stats.bytesAfter -= out.length - pointer.length;
+  stats.hits.push({ shape, filter: FILTERS.DUPLICATE_RESULT, saved: out.length - pointer.length });
+  return pointer;
+}
+
+// null when this result must never be deduplicated: feature off, no id, or an error.
+function dedupTarget(seen, result, id) {
+  if (!seen || !id || result.is_error === true || result.status === "error") return null;
+  return { seen, id };
+}
+
+// Pointer text when an earlier result in this request has the same text, else null.
+// The first copy always stays, so the cached prompt prefix keeps its bytes.
+function duplicatePointer(text, toolName, { seen, id }) {
+  if (text.length < DEDUP_MIN_CHARS) return null;
+  const first = seen.get(text);
+  if (!first) {
+    seen.set(text, { id, toolName });
+    return null;
+  }
+  if (first.id === id || isJsonError(text)) return null;
+  // Not every provider shows call ids to the model, so also name the tool and
+  // quote the start of the first copy.
+  const preview = JSON.stringify(text.slice(0, DEDUP_PREVIEW_CHARS));
+  const pointer = `[Duplicate tool result: identical to the earlier ${first.toolName || "tool"} result (call ${first.id}) that starts with ${preview}. See that result for the full content.]`;
+  // Staying under the minimum keeps a second pass from touching the pointer.
+  return pointer.length < DEDUP_MIN_CHARS ? pointer : null;
+}
+
+// Agents that wrap output as {"output","exit_code","error"} report failures inside the text.
+function isJsonError(text) {
+  if (!text.startsWith("{")) return false;
+  try {
+    const parsed = JSON.parse(text);
+    return !!parsed.error || (parsed.exit_code != null && parsed.exit_code !== 0);
+  } catch {
+    return false;
+  }
+}
+
+function filterText(text, stats, shape, toolName) {
   const bytesIn = text.length;
   stats.bytesBefore += bytesIn;
 

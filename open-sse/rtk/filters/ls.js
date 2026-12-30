@@ -1,6 +1,12 @@
 // Port of compact_ls (rtk/src/cmds/system/ls.rs:154-232)
 // Input: `ls -la` style output. Output: compact "name/  (dirs)\nname  size"
-import { LS_EXT_SUMMARY_TOP, LS_NOISE_DIRS } from "../constants.js";
+// Only runs of real ls rows are compacted. Every other line is copied verbatim:
+// a shell command often prints more than the listing (test failures, HTTP errors).
+import { LS_EXT_SUMMARY_TOP, LS_MIN_RUN_ROWS, LS_NOISE_DIRS } from "../constants.js";
+
+// Dirs, files and symlinks only; device/socket rows stay verbatim.
+const LS_ROW_RE = /^[-dl][-rwxsStT]{9}[.+@]?\s/;
+const LS_TOTAL_RE = /^total \S+$/;
 
 // Rust LS_DATE_RE: month + day + (year|HH:MM)
 const LS_DATE_RE = /\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+(\d{4}|\d{2}:\d{2})\s+/;
@@ -12,6 +18,7 @@ function humanSize(bytes) {
 }
 
 function parseLsLine(line) {
+  if (!LS_ROW_RE.test(line)) return null;
   const m = LS_DATE_RE.exec(line);
   if (!m) return null;
   const name = line.slice(m.index + m[0].length);
@@ -32,33 +39,52 @@ function parseLsLine(line) {
 }
 
 export function ls(input) {
+  const out = [];
+  let rows = [];     // parsed rows of the current run
+  let rawRun = [];   // the same run as raw lines, including its "total N" header
+
+  const flushRun = () => {
+    const raw = rawRun.join("\n");
+    const compact = rows.length >= LS_MIN_RUN_ROWS ? compactRows(rows) : raw;
+    if (rawRun.length > 0) out.push(compact.length < raw.length ? compact : raw);
+    rows = [];
+    rawRun = [];
+  };
+
+  for (const line of input.split("\n")) {
+    const parsed = parseLsLine(line);
+    if (parsed) {
+      rows.push(parsed);
+      rawRun.push(line);
+      continue;
+    }
+    flushRun();
+    if (LS_TOTAL_RE.test(line)) rawRun.push(line);
+    else out.push(line);
+  }
+  flushRun();
+  return out.join("\n");
+}
+
+function compactRows(rows) {
   const dirs = [];
   const files = [];      // [name, sizeStr]
   const byExt = new Map();
 
-  for (const line of input.split("\n")) {
-    if (line.startsWith("total ") || line.length === 0) continue;
-    const parsed = parseLsLine(line);
-    if (!parsed) continue;
+  for (const parsed of rows) {
     if (parsed.name === "." || parsed.name === "..") continue;
 
     // Rust ls.rs: noise dirs stay visible by name, their contents are skipped
-    if (LS_NOISE_DIRS.includes(parsed.name)) {
+    if (parsed.fileType === "d" || LS_NOISE_DIRS.includes(parsed.name)) {
       dirs.push(parsed.name);
       continue;
     }
 
-    if (parsed.fileType === "d") {
-      dirs.push(parsed.name);
-    } else if (parsed.fileType === "-" || parsed.fileType === "l") {
-      const dot = parsed.name.lastIndexOf(".");
-      const ext = dot > 0 ? parsed.name.slice(dot) : "no ext";
-      byExt.set(ext, (byExt.get(ext) || 0) + 1);
-      files.push([parsed.name, humanSize(parsed.size)]);
-    }
+    const dot = parsed.name.lastIndexOf(".");
+    const ext = dot > 0 ? parsed.name.slice(dot) : "no ext";
+    byExt.set(ext, (byExt.get(ext) || 0) + 1);
+    files.push([parsed.name, humanSize(parsed.size)]);
   }
-
-  if (dirs.length === 0 && files.length === 0) return input;
 
   let out = "";
   for (const d of dirs) out += `${d}/\n`;
