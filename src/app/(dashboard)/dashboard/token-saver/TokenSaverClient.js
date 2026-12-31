@@ -455,7 +455,10 @@ export default function TokenSaverClient() {
   const [rtkEnabled, setRtkEnabledState] = useState(true);
   const [rtkDedupEnabled, setRtkDedupEnabled] = useState(false);
   const [headroomEnabled, setHeadroomEnabled] = useState(false);
-  const [headroomUrl, setHeadroomUrl] = useState("http://localhost:8787");
+  const [headroomUrl, setHeadroomUrl] = useState("");
+  const [headroomSaving, setHeadroomSaving] = useState(false);
+  const [approvalUrl, setApprovalUrl] = useState("");
+  const headroomRequest = useRef(0);
   const [headroomTimeoutMs, setHeadroomTimeoutMs] = useState(3000);
   const [headroomStatus, setHeadroomStatus] = useState({
     installed: false,
@@ -567,27 +570,17 @@ export default function TokenSaverClient() {
     patchSetting({ cavemanEnabled: value });
   };
 
-  const handleHeadroomEnabled = (value) => {
-    const nextUrl = headroomUrl.trim() || "http://localhost:8787";
-    setHeadroomUrl(nextUrl);
-    setHeadroomEnabled(value);
-    patchSetting({ headroomEnabled: value, headroomUrl: nextUrl });
-  };
-
-  const handleHeadroomUrlBlur = async () => {
-    const next = headroomUrl.trim() || "http://localhost:8787";
-    setHeadroomUrl(next);
-    await patchSetting({ headroomUrl: next });
-    refreshHeadroomStatus();
-  };
-
   const refreshHeadroomStatus = useCallback(async () => {
+    const id = ++headroomRequest.current;
     setHeadroomStatus((s) => ({ ...s, loading: true }));
     try {
       const res = await fetch("/api/headroom/status", {
         headers: { "Cache-Control": "no-store" },
       });
       const data = await res.json();
+      if (id !== headroomRequest.current) return;
+      if (!res.ok) throw new Error(data.error || "Unable to check Headroom status");
+      setHeadroomUrl(data.url || "");
       setHeadroomStatus({ ...data, loading: false });
       if (!data?.installed) {
         setHeadroomExtras({
@@ -622,13 +615,9 @@ export default function TokenSaverClient() {
         });
         setPendingExtras([]);
       }
-    } catch {
-      setHeadroomStatus({
-        installed: false,
-        running: false,
-        python: null,
-        loading: false,
-      });
+    } catch (error) {
+      if (id !== headroomRequest.current) return;
+      setHeadroomStatus({ running: false, localUrl: false, loading: false, error: error.message });
       setHeadroomExtras({
         version: null,
         extras: { code: false, ml: false },
@@ -638,6 +627,36 @@ export default function TokenSaverClient() {
       setPendingExtras([]);
     }
   }, []);
+
+  const saveHeadroom = async (patch, approve = false) => {
+    setHeadroomActionError("");
+    setHeadroomSaving(true);
+    try {
+      const response = await fetch(approve ? "/api/headroom/status" : "/api/settings", {
+        method: approve ? "POST" : "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Unable to save Headroom settings");
+      if (!approve) setHeadroomEnabled(!!data.headroomEnabled);
+      if (approve || "headroomUrl" in patch) await refreshHeadroomStatus();
+    } catch (error) {
+      setHeadroomActionError(error.message);
+      if (approve) await refreshHeadroomStatus();
+    } finally {
+      setHeadroomSaving(false);
+    }
+  };
+
+  const handleHeadroomUrlBlur = () => {
+    const url = headroomUrl.trim();
+    if (url === (headroomStatus.url || "")) {
+      setHeadroomUrl(url);
+      return;
+    }
+    saveHeadroom({ headroomUrl: url });
+  };
 
   const handleHeadroomStart = useCallback(async () => {
     setHeadroomActionError("");
@@ -885,7 +904,7 @@ export default function TokenSaverClient() {
           setRtkEnabledState(data.rtkEnabled !== false);
           setRtkDedupEnabled(!!data.rtkDedupEnabled);
           setHeadroomEnabled(!!data.headroomEnabled);
-          setHeadroomUrl(data.headroomUrl || "http://localhost:8787");
+          setHeadroomUrl(data.headroomUrl || "");
           if (typeof data.headroomTimeoutMs === "number") setHeadroomTimeoutMs(data.headroomTimeoutMs);
           setCodeAware(data.headroomCodeAware === true);
           setKompress(data.headroomKompress !== false);
@@ -907,7 +926,14 @@ export default function TokenSaverClient() {
   }, [refreshHeadroomStatus, refreshPxpipeStatus, runPxpipeHealth]);
 
   const headroomRunning = !!headroomStatus.running;
-  const headroomStatusLabel = headroomStatus.loading
+  const headroomBusy = headroomSaving || headroomStatus.loading || headroomActionLoading;
+  const headroomBlocked = headroomStatus.approvalRequired;
+  const headroomWarning = headroomStatus.error || (headroomBlocked
+    ? "Headroom compression paused. Chat continues without it."
+    : "");
+  const headroomStatusLabel = headroomStatus.error ? "Unavailable"
+    : headroomBlocked ? (headroomStatus.url ? "Approval required" : "Invalid URL")
+    : headroomStatus.loading
     ? "Checking…"
     : headroomRunning
       ? "Running"
@@ -1016,10 +1042,14 @@ export default function TokenSaverClient() {
             <p className="text-sm text-text-muted mt-1">
               Compress prompts via /v1/compress before routing to the model
             </p>
+            {(headroomWarning || headroomActionError) && (
+              <p role="status" className="text-sm text-warning mt-1">{headroomActionError || headroomWarning}</p>
+            )}
           </div>
           <Toggle
             checked={headroomEnabled}
-            onChange={() => handleHeadroomEnabled(!headroomEnabled)}
+            disabled={headroomBusy}
+            onChange={() => saveHeadroom({ headroomEnabled: !headroomEnabled })}
           />
         </div>
         {headroomStatus.installed && (
@@ -1302,6 +1332,7 @@ export default function TokenSaverClient() {
 
       <Modal
         isOpen={showHeadroomInstallModal}
+        inert={!!approvalUrl}
         title={headroomRunning ? "Headroom" : "Setup Headroom"}
         onClose={() => setShowHeadroomInstallModal(false)}
       >
@@ -1314,7 +1345,7 @@ export default function TokenSaverClient() {
               {headroomStatusLabel}
             </span>
           </div>
-          {headroomRunning && (
+          {headroomRunning && headroomStatus.local && (
             <a
               href="/api/headroom/proxy/dashboard"
               target="_blank"
@@ -1328,15 +1359,28 @@ export default function TokenSaverClient() {
             <p className="text-sm font-medium">Proxy URL</p>
             <Input
               value={headroomUrl}
-              onChange={(e) => setHeadroomUrl(e.target.value)}
+              onChange={(e) => {
+                setHeadroomActionError("");
+                setHeadroomUrl(e.target.value);
+              }}
+              disabled={headroomBusy}
               onBlur={handleHeadroomUrlBlur}
-              placeholder="http://localhost:8787"
+              placeholder={headroomStatus.defaultUrl || "Enter a Headroom URL"}
               className="font-mono text-sm"
             />
             <p className="text-xs text-text-muted">
-              Use a local proxy for Start/Stop, or an external Docker sidecar
-              like http://headroom:8787.
+              Use the local proxy, or set HEADROOM_URL on the server for Docker or a custom proxy.
             </p>
+            {headroomWarning && <p role="status" className="text-sm text-warning">{headroomWarning}</p>}
+            {headroomBlocked && !headroomStatus.url && (
+              <p className="text-sm text-warning">Enter an HTTP(S) URL without credentials, query or fragment.</p>
+            )}
+            {headroomBlocked && headroomStatus.url && (headroomStatus.local ? (
+              <Button size="sm" variant="secondary" disabled={headroomBusy || headroomUrl !== headroomStatus.url}
+                onClick={() => setApprovalUrl(headroomStatus.url)}>Review and approve URL</Button>
+            ) : (
+              <p className="text-sm text-warning">Open this page on the 9Router host to approve the URL, or set HEADROOM_URL on the server.</p>
+            ))}
           </div>
           <div className="flex flex-col gap-1">
             <p className="text-sm font-medium">Timeout (ms)</p>
@@ -1351,7 +1395,7 @@ export default function TokenSaverClient() {
               Request timeout in milliseconds. Defaults to 3000 ms.
             </p>
           </div>
-          {headroomManaged ? (
+          {headroomWarning || headroomBusy ? null : headroomManaged ? (
             <Button
               onClick={handleHeadroomStop}
               variant="ghost"
@@ -1409,7 +1453,11 @@ export default function TokenSaverClient() {
           )}
           <div className="flex gap-2">
             <Button
-              onClick={() => refreshHeadroomStatus()}
+              disabled={headroomBusy}
+              onClick={() => {
+                setHeadroomActionError("");
+                refreshHeadroomStatus();
+              }}
               variant="ghost"
               fullWidth
             >
@@ -1417,6 +1465,7 @@ export default function TokenSaverClient() {
             </Button>
             <Button
               onClick={() => setShowHeadroomInstallModal(false)}
+              disabled={headroomBusy || headroomUrl !== (headroomStatus.url || "")}
               fullWidth
             >
               Done
@@ -1533,6 +1582,21 @@ export default function TokenSaverClient() {
         </div>
       </Modal>
 
+      <ConfirmModal
+        isOpen={!!approvalUrl}
+        title="Approve Headroom URL?"
+        message={<>
+          When compression is enabled, chat content can be sent to this address. Approve only a server you trust.
+          <bdi className="block mt-2 break-all font-mono text-sm text-text-main">{approvalUrl}</bdi>
+        </>}
+        confirmText="Approve URL"
+        variant="primary"
+        onClose={() => setApprovalUrl("")}
+        onConfirm={() => {
+          setApprovalUrl("");
+          saveHeadroom({ approve: true, url: approvalUrl }, true);
+        }}
+      />
       <ConfirmModal
         isOpen={!!extrasConfirm}
         onClose={() => setExtrasConfirm(null)}
